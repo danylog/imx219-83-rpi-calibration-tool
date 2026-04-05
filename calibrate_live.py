@@ -45,7 +45,7 @@ import time
 import cv2
 import numpy as np
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CALIB_DIR = os.path.join(BASE_DIR, "calibration")
 
 # ── thresholds ────────────────────────────────────────────────────────────────
@@ -253,65 +253,27 @@ class CalibState:
     def n(self):
         return len(self.obj_pts)
 
-    # ── calibration ───────────────────────────────────────────────────────────
-
-    def calibrate(self):
-        if self.n < MIN_FRAMES_BEFORE_CALIB:
-            return
-        self.last_calib_n = self.n
-
-        # Per-camera intrinsics
-        try:
-            self.rms0, self.K0, self.D0, _, _ = cv2.calibrateCamera(
-                self.obj_pts, self.img_pts0, self.img_size, None, None,
-                flags=cv2.CALIB_RATIONAL_MODEL,
-                criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6),
-            )
-        except cv2.error:
-            return
-
-        if self.stereo and len(self.img_pts1) == self.n:
-            try:
-                self.rms1, self.K1, self.D1, _, _ = cv2.calibrateCamera(
-                    self.obj_pts, self.img_pts1, self.img_size, None, None,
-                    flags=cv2.CALIB_RATIONAL_MODEL,
-                    criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6),
-                )
-            except cv2.error:
-                return
-
-            try:
-                self.rms_stereo, K0s, D0s, K1s, D1s, R, T, E, F = cv2.stereoCalibrate(
-                    self.obj_pts, self.img_pts0, self.img_pts1,
-                    self.K0, self.D0, self.K1, self.D1,
-                    self.img_size,
-                    flags=cv2.CALIB_FIX_INTRINSIC,
-                    criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6),
-                )
-                self.K0, self.D0 = K0s, D0s
-                self.K1, self.D1 = K1s, D1s
-                self.R, self.T = R, T
-
-                self.R0, self.R1, self.P0, self.P1, self.Q, _, _ = cv2.stereoRectify(
-                    K0s, D0s, K1s, D1s, self.img_size, R, T,
-                    flags=cv2.CALIB_ZERO_DISPARITY, alpha=0,
-                )
-                self.map0x, self.map0y = cv2.initUndistortRectifyMap(
-                    K0s, D0s, self.R0, self.P0, self.img_size, cv2.CV_32FC1)
-                self.map1x, self.map1y = cv2.initUndistortRectifyMap(
-                    K1s, D1s, self.R1, self.P1, self.img_size, cv2.CV_32FC1)
-
-                # Epipolar residual
-                res = []
-                for p0, p1 in zip(self.img_pts0, self.img_pts1):
-                    r0 = cv2.undistortPoints(p0.reshape(-1,1,2), K0s, D0s, R=self.R0, P=self.P0)
-                    r1 = cv2.undistortPoints(p1.reshape(-1,1,2), K1s, D1s, R=self.R1, P=self.P1)
-                    res.extend(np.abs(r0[:,0,1] - r1[:,0,1]).tolist())
-                self.epipolar_mean = float(np.mean(res)) if res else float("inf")
-
-            except cv2.error:
-                return
-
+    def apply_result(self, result):
+        """Apply a CalibResult produced by CalibWorker (called from main thread)."""
+        self.rms0          = result.rms0
+        self.K0            = result.K0
+        self.D0            = result.D0
+        self.rms1          = result.rms1
+        self.K1            = result.K1
+        self.D1            = result.D1
+        self.rms_stereo    = result.rms_stereo
+        self.R             = result.R
+        self.T             = result.T
+        self.R0            = result.R0
+        self.R1            = result.R1
+        self.P0            = result.P0
+        self.P1            = result.P1
+        self.Q             = result.Q
+        self.map0x         = result.map0x
+        self.map0y         = result.map0y
+        self.map1x         = result.map1x
+        self.map1y         = result.map1y
+        self.epipolar_mean = result.epipolar_mean
         self._update_stable()
 
     def _update_stable(self):
@@ -368,6 +330,116 @@ class CalibState:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Background calibration worker
+# ══════════════════════════════════════════════════════════════════════════════
+
+class _CalibResult:
+    """Plain data container for results coming back from the worker thread."""
+    def __init__(self):
+        self.rms0 = self.rms1 = self.rms_stereo = float("inf")
+        self.K0 = self.D0 = self.K1 = self.D1 = None
+        self.R  = self.T  = None
+        self.R0 = self.R1 = self.P0 = self.P1 = self.Q = None
+        self.map0x = self.map0y = self.map1x = self.map1y = None
+        self.epipolar_mean = float("inf")
+
+
+class CalibWorker:
+    """
+    Runs cv2.calibrateCamera / cv2.stereoCalibrate in a daemon thread so the
+    capture loop never blocks.  Call trigger() to start a new run; poll done
+    to check completion; consume result with take_result().
+    """
+
+    def __init__(self):
+        self._thread   = None
+        self._result   = None   # set by worker thread when finished
+        self._lock     = threading.Lock()
+
+    @property
+    def busy(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def trigger(self, state):
+        """
+        Snapshot the current frame data from state and kick off calibration.
+        Does nothing if a calibration is already running.
+        """
+        if self.busy:
+            return
+
+        # Snapshot — deep-copy so the main thread can keep adding frames
+        obj_pts  = [p.copy() for p in state.obj_pts]
+        img_pts0 = [p.copy() for p in state.img_pts0]
+        img_pts1 = [p.copy() for p in state.img_pts1] if state.stereo else []
+        stereo   = state.stereo
+        img_size = state.img_size
+
+        state.last_calib_n = state.n   # record snapshot size
+
+        def _run():
+            r = _CalibResult()
+            CRIT = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 60, 1e-5)
+
+            try:
+                r.rms0, r.K0, r.D0, _, _ = cv2.calibrateCamera(
+                    obj_pts, img_pts0, img_size, None, None,
+                    criteria=CRIT,
+                )
+            except cv2.error:
+                with self._lock:
+                    self._result = r
+                return
+
+            if stereo and len(img_pts1) == len(obj_pts):
+                try:
+                    r.rms1, r.K1, r.D1, _, _ = cv2.calibrateCamera(
+                        obj_pts, img_pts1, img_size, None, None,
+                        criteria=CRIT,
+                    )
+                    r.rms_stereo, K0s, D0s, K1s, D1s, R, T, _, _ = cv2.stereoCalibrate(
+                        obj_pts, img_pts0, img_pts1,
+                        r.K0, r.D0, r.K1, r.D1,
+                        img_size,
+                        flags=cv2.CALIB_FIX_INTRINSIC,
+                        criteria=CRIT,
+                    )
+                    r.K0, r.D0, r.K1, r.D1 = K0s, D0s, K1s, D1s
+                    r.R, r.T = R, T
+                    r.R0, r.R1, r.P0, r.P1, r.Q, _, _ = cv2.stereoRectify(
+                        K0s, D0s, K1s, D1s, img_size, R, T,
+                        flags=cv2.CALIB_ZERO_DISPARITY, alpha=0,
+                    )
+                    r.map0x, r.map0y = cv2.initUndistortRectifyMap(
+                        K0s, D0s, r.R0, r.P0, img_size, cv2.CV_32FC1)
+                    r.map1x, r.map1y = cv2.initUndistortRectifyMap(
+                        K1s, D1s, r.R1, r.P1, img_size, cv2.CV_32FC1)
+
+                    res = []
+                    for p0, p1 in zip(img_pts0, img_pts1):
+                        u0 = cv2.undistortPoints(p0.reshape(-1,1,2), K0s, D0s, R=r.R0, P=r.P0)
+                        u1 = cv2.undistortPoints(p1.reshape(-1,1,2), K1s, D1s, R=r.R1, P=r.P1)
+                        res.extend(np.abs(u0[:,0,1] - u1[:,0,1]).tolist())
+                    r.epipolar_mean = float(np.mean(res)) if res else float("inf")
+
+                except cv2.error:
+                    pass
+
+            with self._lock:
+                self._result = r
+
+        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread.start()
+
+    def take_result(self):
+        """Return the finished CalibResult and clear it, or None if not ready."""
+        with self._lock:
+            r = self._result
+            self._result = None
+        return r
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Overlay rendering
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -402,7 +474,7 @@ def _rms_color(rms, threshold):
     return C_GREEN if rms < threshold else C_RED
 
 
-def draw_overlay(frames, state, detect_results, stereo, countdown=None):
+def draw_overlay(frames, state, detect_results, stereo, countdown=None, calibrating=False):
     """
     Compose the combined display frame with status overlay.
 
@@ -469,6 +541,9 @@ def draw_overlay(frames, state, detect_results, stereo, countdown=None):
     elif state.is_acceptable():
         _text(combined, "PASS — press s to save", W // 2 - 140, H - bar_h + 30,
               scale=0.65, color=C_GREEN, thickness=2)
+    elif calibrating:
+        _text(combined, "Calibrating...",
+              W // 2 - 80, H - bar_h + 30, scale=0.65, color=C_YELLOW, thickness=2)
     elif state.n < MIN_FRAMES_BEFORE_CALIB:
         need = MIN_FRAMES_BEFORE_CALIB - state.n
         _text(combined, f"Collecting...  need {need} more diverse frames",
@@ -598,9 +673,10 @@ def main():
         args.square_size, args.marker_size,
     )
 
-    # ── state ─────────────────────────────────────────────────────────────────
-    state = CalibState(stereo, img_size,
-                       rms_thresh_intrinsic, rms_thresh_stereo)
+    # ── state + background worker ─────────────────────────────────────────────
+    state  = CalibState(stereo, img_size,
+                        rms_thresh_intrinsic, rms_thresh_stereo)
+    worker = CalibWorker()
 
     # ── display ───────────────────────────────────────────────────────────────
     use_web = args.web is not None
@@ -648,10 +724,16 @@ def main():
                 if result is not None:
                     frames[i] = draw_fn(frame, result[1], True)
 
-        # ── recalibrate if enough new frames ─────────────────────────────────
+        # ── apply finished calibration result (non-blocking) ─────────────────
+        result = worker.take_result()
+        if result is not None:
+            state.apply_result(result)
+
+        # ── trigger background calibration if enough new frames ───────────────
         if (state.n >= MIN_FRAMES_BEFORE_CALIB and
-                state.n - state.last_calib_n >= RECALIB_EVERY):
-            state.calibrate()
+                state.n - state.last_calib_n >= RECALIB_EVERY and
+                not worker.busy):
+            worker.trigger(state)
 
         # ── countdown logic ───────────────────────────────────────────────────
         countdown_display = None
@@ -668,7 +750,8 @@ def main():
             pass_time = None   # reset if it drops back below threshold
 
         # ── render ────────────────────────────────────────────────────────────
-        display = draw_overlay(frames, state, results, stereo, countdown_display)
+        display = draw_overlay(frames, state, results, stereo,
+                               countdown_display, calibrating=worker.busy)
 
         if use_web:
             with _web_frame_lock:
@@ -688,8 +771,9 @@ def main():
                     print("Nothing to save yet — need at least one calibration run")
                 break
             elif key == ord("r"):       # reset
-                state = CalibState(stereo, img_size,
-                                   rms_thresh_intrinsic, rms_thresh_stereo)
+                state  = CalibState(stereo, img_size,
+                                    rms_thresh_intrinsic, rms_thresh_stereo)
+                worker = CalibWorker()
                 pass_time = None
                 print("Reset — starting over")
 
