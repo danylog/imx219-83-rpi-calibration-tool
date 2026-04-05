@@ -630,7 +630,7 @@ def main():
     ap.add_argument("--pattern", choices=["chessboard", "charuco"], default="chessboard")
     ap.add_argument("--board-w",     type=int,   default=9)
     ap.add_argument("--board-h",     type=int,   default=6)
-    ap.add_argument("--square-size", type=float, default=25.0,
+    ap.add_argument("--square-size", type=float, default=20.6,
                     help="Square side in mm [default: 25]")
     ap.add_argument("--marker-size", type=float, default=18.0,
                     help="ArUco marker side in mm — charuco only [default: 18]")
