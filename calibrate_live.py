@@ -49,11 +49,21 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CALIB_DIR = os.path.join(BASE_DIR, "calibration")
 
 # ── thresholds ────────────────────────────────────────────────────────────────
-RMS_PASS_INTRINSIC = 0.5   # px — acceptable single-camera RMS
-RMS_PASS_STEREO    = 0.8   # px — acceptable stereo RMS
-MIN_FRAMES_BEFORE_CALIB = 15   # minimum diverse frames before first attempt
-RECALIB_EVERY       = 5        # re-run calibration after every N new frames
-STABLE_PASSES_NEEDED = 2        # consecutive passes before auto-saving
+RMS_PASS_INTRINSIC   = 0.5   # px — acceptable single-camera RMS
+RMS_PASS_STEREO      = 0.8   # px — acceptable stereo RMS
+EPIPOLAR_PASS        = 1.0   # px — max mean epipolar row error after rectification
+MIN_FRAMES_BEFORE_CALIB = 40   # minimum diverse frames before first attempt
+RECALIB_EVERY        = 5        # re-run calibration after every N new frames
+STABLE_PASSES_NEEDED = 3        # consecutive passes before auto-saving
+
+# Coverage grid — image is divided into GRID_COLS × GRID_ROWS cells.
+# All cells must be touched by detected corners before calibration can pass.
+GRID_COLS = 4
+GRID_ROWS = 3
+
+# Tilt variety — board must be seen at these many distinct tilt buckets
+# (angle of board long-axis, quantised into N_TILT_BUCKETS bins of 180°).
+N_TILT_BUCKETS = 6   # 0°, 30°, 60°, 90°, 120°, 150° — need all 6 covered
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -177,6 +187,63 @@ def make_board(pattern, board_w, board_h, square_size_mm, marker_size_mm):
     return detect, draw
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Coverage and tilt tracking
+# ══════════════════════════════════════════════════════════════════════════════
+
+class CoverageGrid:
+    """Tracks which image regions have been covered by board corners."""
+
+    def __init__(self, img_w, img_h):
+        self.img_w = img_w
+        self.img_h = img_h
+        self.covered = np.zeros((GRID_ROWS, GRID_COLS), bool)
+
+    def update(self, corners):
+        for x, y in corners.reshape(-1, 2):
+            c = min(int(x / self.img_w * GRID_COLS), GRID_COLS - 1)
+            r = min(int(y / self.img_h * GRID_ROWS), GRID_ROWS - 1)
+            self.covered[r, c] = True
+
+    @property
+    def fill_ratio(self):
+        return float(self.covered.sum()) / self.covered.size
+
+    @property
+    def all_covered(self):
+        return bool(self.covered.all())
+
+    def draw(self, img):
+        """Overlay a semi-transparent coverage grid on img (in place)."""
+        h, w = img.shape[:2]
+        cw = w // GRID_COLS
+        ch = h // GRID_ROWS
+        overlay = img.copy()
+        for r in range(GRID_ROWS):
+            for c in range(GRID_COLS):
+                color = (0, 140, 0) if self.covered[r, c] else (0, 0, 160)
+                cv2.rectangle(overlay, (c*cw, r*ch), (c*cw+cw, r*ch+ch), color, -1)
+        cv2.addWeighted(overlay, 0.22, img, 0.78, 0, img)
+        for c in range(1, GRID_COLS):
+            cv2.line(img, (c*cw, 0), (c*cw, h), (80, 80, 80), 1)
+        for r in range(1, GRID_ROWS):
+            cv2.line(img, (0, r*ch), (w, r*ch), (80, 80, 80), 1)
+
+
+def board_tilt_bucket(corners):
+    """
+    Return which tilt bucket (0..N_TILT_BUCKETS-1) the board is in.
+    Uses PCA on the corner cloud: the angle of the first principal component
+    gives the board's long-axis orientation in [0°, 180°).
+    """
+    pts = corners.reshape(-1, 2).astype(np.float32)
+    mean = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - mean)
+    angle_deg = float(np.degrees(np.arctan2(vt[0, 1], vt[0, 0]))) % 180.0
+    bucket = int(angle_deg / 180.0 * N_TILT_BUCKETS) % N_TILT_BUCKETS
+    return bucket
+
+
 def is_diverse_enough(new_corners, collected, min_dist=20.0):
     if not collected:
         return True
@@ -210,6 +277,10 @@ class CalibState:
         self.img_pts1 = []       # cam1 image points (stereo only)
         self.corners0_collected = []   # for diversity check
         self.corners1_collected = []
+
+        # Coverage and tilt tracking
+        self.coverage = CoverageGrid(img_size[0], img_size[1])
+        self.tilt_buckets_seen: set = set()  # which tilt buckets have been collected
 
         # Results
         self.K0 = self.D0 = None
@@ -247,6 +318,9 @@ class CalibState:
         if self.stereo and corners1 is not None:
             self.img_pts1.append(corners1)
             self.corners1_collected.append(corners1.copy())
+
+        self.coverage.update(corners0)
+        self.tilt_buckets_seen.add(board_tilt_bucket(corners0))
         return True
 
     @property
@@ -277,11 +351,17 @@ class CalibState:
         self._update_stable()
 
     def _update_stable(self):
+        coverage_ok = self.coverage.all_covered
+        tilt_ok     = len(self.tilt_buckets_seen) >= N_TILT_BUCKETS
+
         if self.stereo:
-            passing = (self.rms_stereo < self.rms_thresh_stereo and
-                       self.rms0 < self.rms_thresh_intrinsic)
+            passing = (self.rms_stereo  < self.rms_thresh_stereo and
+                       self.rms0        < self.rms_thresh_intrinsic and
+                       self.epipolar_mean < EPIPOLAR_PASS and
+                       coverage_ok and tilt_ok)
         else:
-            passing = self.rms0 < self.rms_thresh_intrinsic
+            passing = (self.rms0 < self.rms_thresh_intrinsic and
+                       coverage_ok and tilt_ok)
 
         if passing:
             self.stable_count += 1
@@ -491,11 +571,15 @@ def draw_overlay(frames, state, detect_results, stereo, countdown=None, calibrat
         corners  = result[1] if detected else None
         label    = f"cam{i}"
 
+        # Coverage grid overlay on cam0 only
+        if i == 0:
+            state.coverage.draw(vis)
+
         # Detection indicator border
         border_color = C_GREEN if detected else C_RED
         cv2.rectangle(vis, (0, 0), (vis.shape[1]-1, vis.shape[0]-1), border_color, 3)
 
-        # Draw detected corners (already drawn by draw_fn, just add a label)
+        # Draw detected corners
         if detected and corners is not None:
             for pt in corners.reshape(-1, 2).astype(int):
                 cv2.circle(vis, tuple(pt), 3, C_GREEN, -1)
@@ -507,55 +591,82 @@ def draw_overlay(frames, state, detect_results, stereo, countdown=None, calibrat
 
     combined = np.hstack(annotated)
     H, W = combined.shape[:2]
-    bar_h = 52
+    bar_h = 70
+
+    coverage_ok = state.coverage.all_covered
+    tilt_ok     = len(state.tilt_buckets_seen) >= N_TILT_BUCKETS
 
     # ── bottom status bar ─────────────────────────────────────────────────────
     if state.is_acceptable() or countdown is not None:
-        bar_color = (0, 80, 0)   # dark green
+        bar_color = (0, 80, 0)
     elif state.n >= MIN_FRAMES_BEFORE_CALIB and state.rms0 < float("inf"):
-        bar_color = (0, 60, 100)  # dark orange/amber
+        bar_color = (0, 60, 100)
     else:
         bar_color = C_DARK
 
     _bar(combined, H - bar_h, bar_h, bar_color, alpha=0.75)
 
-    # Frame counter
-    _text(combined, f"Frames: {state.n}", 10, H - bar_h + 20, scale=0.6, color=C_WHITE, thickness=2)
+    # ── row 1: frame count + RMS ───────────────────────────────────────────────
+    _text(combined, f"Frames: {state.n}/{MIN_FRAMES_BEFORE_CALIB}", 10, H - bar_h + 18,
+          scale=0.55, color=C_WHITE, thickness=1)
 
-    # RMS values
     if state.rms0 < float("inf"):
         c0 = _rms_color(state.rms0, state.rms_thresh_intrinsic)
-        _text(combined, f"cam0 RMS: {state.rms0:.3f}px", 10, H - bar_h + 42, scale=0.55, color=c0, thickness=1)
+        _text(combined, f"cam0 RMS:{state.rms0:.3f}px", 160, H - bar_h + 18,
+              scale=0.55, color=c0, thickness=1)
 
     if stereo and state.rms_stereo < float("inf"):
         cs = _rms_color(state.rms_stereo, state.rms_thresh_stereo)
-        _text(combined, f"stereo RMS: {state.rms_stereo:.3f}px  epi: {state.epipolar_mean:.2f}px",
-              200, H - bar_h + 42, scale=0.55, color=cs, thickness=1)
-    elif not stereo and state.rms0 < float("inf"):
-        pass  # already shown above
+        _text(combined, f"stereo RMS:{state.rms_stereo:.3f}px", 340, H - bar_h + 18,
+              scale=0.55, color=cs, thickness=1)
+        epi_color = C_GREEN if state.epipolar_mean < EPIPOLAR_PASS else C_RED
+        _text(combined, f"epi:|Δy|={state.epipolar_mean:.2f}px", 530, H - bar_h + 18,
+              scale=0.55, color=epi_color, thickness=1)
 
-    # Status / countdown
+    # ── row 2: coverage + tilt indicators ─────────────────────────────────────
+    cov_pct  = int(state.coverage.fill_ratio * 100)
+    cov_col  = C_GREEN if coverage_ok else C_YELLOW
+    tilt_col = C_GREEN if tilt_ok else C_YELLOW
+    tilt_n   = len(state.tilt_buckets_seen)
+    _text(combined, f"Coverage:{cov_pct}%", 10, H - bar_h + 38,
+          scale=0.55, color=cov_col, thickness=1)
+    _text(combined, f"Tilts:{tilt_n}/{N_TILT_BUCKETS}", 160, H - bar_h + 38,
+          scale=0.55, color=tilt_col, thickness=1)
+
+    # ── row 3: guidance / countdown ───────────────────────────────────────────
     if countdown is not None:
-        status = f"PASS!  Saving in {countdown}s...  (s = save now)"
-        _text(combined, status, W // 2 - 180, H - bar_h + 30, scale=0.7, color=C_GREEN, thickness=2)
+        _text(combined, f"PASS!  Saving in {countdown}s...  (s=save now)",
+              W // 2 - 200, H - bar_h + 58, scale=0.65, color=C_GREEN, thickness=2)
     elif state.is_acceptable():
-        _text(combined, "PASS — press s to save", W // 2 - 140, H - bar_h + 30,
-              scale=0.65, color=C_GREEN, thickness=2)
+        _text(combined, "PASS — press s to save",
+              W // 2 - 140, H - bar_h + 58, scale=0.65, color=C_GREEN, thickness=2)
     elif calibrating:
         _text(combined, "Calibrating...",
-              W // 2 - 80, H - bar_h + 30, scale=0.65, color=C_YELLOW, thickness=2)
+              W // 2 - 80, H - bar_h + 58, scale=0.65, color=C_YELLOW, thickness=2)
     elif state.n < MIN_FRAMES_BEFORE_CALIB:
         need = MIN_FRAMES_BEFORE_CALIB - state.n
-        _text(combined, f"Collecting...  need {need} more diverse frames",
-              W // 2 - 200, H - bar_h + 30, scale=0.6, color=C_YELLOW, thickness=1)
+        _text(combined, f"Need {need} more frames",
+              10, H - bar_h + 58, scale=0.55, color=C_YELLOW, thickness=1)
     else:
-        _text(combined, "Move board — vary distance, tilt, corners",
-              W // 2 - 210, H - bar_h + 30, scale=0.55, color=C_YELLOW, thickness=1)
+        # Tell user specifically what's still blocking acceptance
+        hints = []
+        if not coverage_ok:
+            hints.append("cover dark grid cells")
+        if not tilt_ok:
+            hints.append(f"rotate board more ({N_TILT_BUCKETS - tilt_n} tilt angles missing)")
+        if stereo and state.epipolar_mean >= EPIPOLAR_PASS:
+            hints.append(f"epi error too high ({state.epipolar_mean:.1f}px > {EPIPOLAR_PASS}px)")
+        if state.rms0 >= state.rms_thresh_intrinsic:
+            hints.append(f"cam0 RMS too high")
+        if stereo and state.rms_stereo >= state.rms_thresh_stereo:
+            hints.append(f"stereo RMS too high")
+        msg = "  |  ".join(hints) if hints else "Keep collecting..."
+        _text(combined, msg, 10, H - bar_h + 58, scale=0.5, color=C_YELLOW, thickness=1)
 
     # ── top info bar ──────────────────────────────────────────────────────────
     _bar(combined, 0, 28, C_DARK, alpha=0.7)
-    hint = "q=quit  s=save  r=reset"
-    _text(combined, hint, W - 230, 18, scale=0.5, color=C_WHITE, thickness=1)
+    hint = "q=quit  s=save  r=reset  |  cam0: coverage grid (green=covered)"
+    _text(combined, hint, W - 500, 18, scale=0.45, color=C_WHITE, thickness=1)
     mode = "STEREO" if stereo else "SINGLE"
     _text(combined, f"LIVE CALIBRATION  [{mode}]", 8, 18, scale=0.55, color=C_BLUE, thickness=2)
 
@@ -684,7 +795,7 @@ def main():
         _start_mjpeg_server(args.web)
     else:
         cv2.namedWindow("Calibration", cv2.WINDOW_NORMAL)
-        cv2.resizeWindow("Calibration", args.width * (2 if stereo else 1) + 4, args.height + 60)
+        cv2.resizeWindow("Calibration", args.width * (2 if stereo else 1) + 4, args.height + 80)
 
     # ── countdown state ───────────────────────────────────────────────────────
     pass_time = None   # time when we first hit acceptable RMS
@@ -771,9 +882,9 @@ def main():
                     print("Nothing to save yet — need at least one calibration run")
                 break
             elif key == ord("r"):       # reset
-                state  = CalibState(stereo, img_size,
-                                    rms_thresh_intrinsic, rms_thresh_stereo)
-                worker = CalibWorker()
+                state     = CalibState(stereo, img_size,
+                                       rms_thresh_intrinsic, rms_thresh_stereo)
+                worker    = CalibWorker()
                 pass_time = None
                 print("Reset — starting over")
 
